@@ -14,13 +14,19 @@ import binascii
 import hashlib
 import hmac
 import json
+import re
 
 ALGORITHMS = ("HS256", "HS384", "HS512", "RS256")
 FAMILY = {"HS256": "oct", "HS384": "oct", "HS512": "oct", "RS256": "RSA"}
 DIGEST = {"HS256": hashlib.sha256, "HS384": hashlib.sha384, "HS512": hashlib.sha512}
 CRITICAL = ()
+# DER prefix for a PKCS#1 v1.5 DigestInfo carrying a SHA-256 digest.
 PKCS1_SHA256 = bytes.fromhex("3031300d060960864801650304020105000420")
 REMOTE_REFERENCES = ("jku", "x5u", "jwk", "x5c")
+
+# Unpadded base64url only: the standard alphabet (+/), padding (=) and every
+# other character are outside this set and therefore rejected.
+_SEGMENT = re.compile(r"[A-Za-z0-9_-]+")
 
 
 class _DuplicateMember(ValueError):
@@ -36,6 +42,18 @@ def _no_duplicates(pairs):
         seen.add(name)
         folded[name] = value
     return folded
+
+
+def _reject_constant(name):
+    raise ValueError("non-finite number %s" % (name,))
+
+
+def _loads(text):
+    # A repeated member is its own rejection reason, so report it through a
+    # dedicated exception and never let a later value overwrite an earlier one.
+    return json.loads(
+        text, object_pairs_hook=_no_duplicates, parse_constant=_reject_constant
+    )
 
 
 def _bad(reason):
@@ -63,9 +81,7 @@ def b64url_decode(segment):
     """Decode one unpadded base64url segment, refusing every other alphabet."""
     if not isinstance(segment, str):
         raise ValueError("segment must be text")
-    if not segment:
-        raise ValueError("segment is empty")
-    if any(char in segment for char in " \t\r\n"):
+    if _SEGMENT.fullmatch(segment) is None:
         raise ValueError("segment is not url safe")
     if len(segment) % 4 == 1:
         raise ValueError("segment length is not decodable")
@@ -80,10 +96,10 @@ def _object(text, label):
     if not isinstance(text, str):
         raise ValueError("%s must be text" % label)
     try:
-        value = json.loads(text)
+        value = _loads(text)
     except _DuplicateMember:
         raise
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ValueError("%s is not json: %s" % (label, exc)) from exc
     if not isinstance(value, dict):
         raise ValueError("%s must be a json object" % label)
@@ -104,20 +120,18 @@ def parse_token(token):
     if token.strip() != token:
         raise ValueError("token must not carry surrounding space")
     parts = token.split(".")
-    if len(parts) < 3:
+    if len(parts) != 3:
         raise ValueError("token must have three segments")
     header = _object(_text(b64url_decode(parts[0]), "header"), "header")
     claims = _object(_text(b64url_decode(parts[1]), "payload"), "payload")
     signature = b64url_decode(parts[2])
-    algorithm = header.get("alg")
-    if not isinstance(algorithm, str) or not algorithm:
-        raise ValueError("header needs an algorithm")
     return {
         "header": header,
         "claims": claims,
         "signing_input": (parts[0] + "." + parts[1]).encode("ascii"),
         "signature": signature,
-        "alg": algorithm,
+        # Presence and value of "alg" is a header-stage concern, not shape.
+        "alg": header.get("alg"),
         "kid": header.get("kid"),
     }
 
@@ -129,20 +143,19 @@ def check_header(header, policy):
     if not isinstance(policy, dict):
         raise ValueError("policy must be a mapping")
     algorithm = header.get("alg")
-    if not isinstance(algorithm, str) or algorithm.lower() == "none":
+    # No case folding may ever let one spelling of "none" into the allow list.
+    if not isinstance(algorithm, str) or not algorithm or algorithm.lower() == "none":
         return _bad("alg")
     allowed = policy.get("algs", ("RS256",))
     if not isinstance(allowed, (list, tuple)) or not allowed:
         raise ValueError("policy algs must be a non-empty sequence")
-    if algorithm not in allowed:
+    # Allow-list membership is literal: no case folding, no prefix matching.
+    if not any(isinstance(entry, str) and entry == algorithm for entry in allowed):
         return _bad("alg")
     required_typ = policy.get("typ")
-    if required_typ is not None and str(header.get("typ", "")).lower() != str(
-        required_typ
-    ).lower():
+    if required_typ is not None and header.get("typ") != required_typ:
         return _bad("typ")
-    crit = header.get("crit")
-    if crit is not None and not isinstance(crit, list):
+    if "crit" in header and header["crit"] != []:
         return _bad("crit")
     for reference in REMOTE_REFERENCES:
         if reference in header:
@@ -154,26 +167,25 @@ def select_key(header, jwks):
     """Pick the unique verification key the header points at."""
     if not isinstance(header, dict):
         raise ValueError("header must be a mapping")
-    if not isinstance(jwks, (list, tuple)) or not jwks:
-        raise ValueError("key set must be a non-empty sequence")
+    if not isinstance(jwks, (list, tuple)):
+        raise ValueError("key set must be a sequence")
     kid = header.get("kid")
-    if not isinstance(kid, str) or not kid:
-        raise ValueError("header needs a key id")
     algorithm = header.get("alg")
     family = FAMILY.get(algorithm)
-    if family is None:
-        raise ValueError("algorithm is not supported")
     matches = []
-    for entry in jwks:
-        if not isinstance(entry, dict):
-            continue
-        if entry.get("kid") != kid:
-            continue
-        if entry.get("use") not in (None, "sig"):
-            continue
-        if entry.get("alg") not in (None, algorithm):
-            continue
-        matches.append(entry)
+    if isinstance(kid, str) and kid and family is not None:
+        for entry in jwks:
+            if not isinstance(entry, dict):
+                continue
+            if entry.get("kid") != kid:
+                continue
+            if "use" in entry and entry["use"] != "sig":
+                continue
+            if entry.get("kty") != family:
+                continue
+            if "alg" in entry and entry["alg"] != algorithm:
+                continue
+            matches.append(entry)
     if len(matches) != 1:
         return {"ok": False, "reason": "key", "key": None}
     return {"ok": True, "reason": None, "key": matches[0]}
@@ -208,20 +220,21 @@ def verify_signature(signing_input, signature, key, algorithm):
     if not isinstance(key, dict):
         raise ValueError("key must be a mapping")
     digest = DIGEST.get(algorithm)
-    if algorithm in ("HS256", "HS384", "HS512"):
+    if digest is not None:
         secret = key.get("k")
         if not isinstance(secret, str) or not secret:
             raise ValueError("hmac key needs octet material")
-        expected = hmac.new(
-            secret.encode("utf-8"), bytes(signing_input).split(b".")[-1], digest
-        ).digest()
+        expected = hmac.new(secret.encode("utf-8"), bytes(signing_input), digest).digest()
         return hmac.compare_digest(expected, bytes(signature))
     if algorithm == "RS256":
         modulus, exponent = _rsa_material(key)
         size = (modulus.bit_length() + 7) // 8
         if len(signature) != size:
             return False
-        recovered = pow(int.from_bytes(bytes(signature), "big"), exponent, modulus)
+        integer = int.from_bytes(bytes(signature), "big")
+        if integer >= modulus:
+            return False
+        recovered = pow(integer, exponent, modulus)
         try:
             block = recovered.to_bytes(size, "big")
         except OverflowError:
@@ -235,7 +248,7 @@ def verify_signature(signing_input, signature, key, algorithm):
         if body[:separator] != b"\xff" * separator:
             return False
         expected = PKCS1_SHA256 + hashlib.sha256(bytes(signing_input)).digest()
-        return hmac.compare_digest(body[separator + 1:], expected)
+        return hmac.compare_digest(body[separator + 1 :], expected)
     raise ValueError("algorithm is not supported")
 
 
@@ -263,20 +276,20 @@ def check_claims(claims, policy):
     audience = policy.get("audience")
     claimed = claims.get("aud")
     if isinstance(claimed, str):
-        if audience not in claimed:
+        if claimed != audience:
             return _bad("aud")
-    elif isinstance(claimed, (list, tuple)):
-        if not claimed or any(not isinstance(item, str) for item in claimed):
+    elif isinstance(claimed, list):
+        if not claimed:
             return _bad("aud")
-        if audience not in claimed:
+        if not any(isinstance(item, str) and item == audience for item in claimed):
             return _bad("aud")
     else:
         return _bad("aud")
     expires = claims.get("exp")
     issued = claims.get("iat")
-    if not _integer(expires) or not _integer(issued):
+    if not _integer(expires):
         return _bad("exp")
-    if now > expires + leeway:
+    if now >= expires + leeway:
         return _bad("exp")
     not_before = claims.get("nbf")
     if not_before is not None:
@@ -284,6 +297,8 @@ def check_claims(claims, policy):
             return _bad("nbf")
         if now + leeway < not_before:
             return _bad("nbf")
+    if not _integer(issued):
+        return _bad("iat")
     if issued > now + leeway:
         return _bad("iat")
     if expires <= issued or expires - issued > lifetime:
@@ -311,7 +326,7 @@ def validate(token, policy, jwks):
         parsed = parse_token(token)
     except _DuplicateMember:
         return _result("duplicate")
-    except ValueError:
+    except (ValueError, RecursionError):
         return _result("shape")
     header = check_header(parsed["header"], policy)
     if not header["ok"]:
@@ -319,13 +334,19 @@ def validate(token, policy, jwks):
     choice = select_key(parsed["header"], jwks)
     if not choice["ok"]:
         return _result("key")
+    # The signature is verified before any claim is inspected so that a forged
+    # token never learns why its claims would have been rejected.
+    try:
+        verified = verify_signature(
+            parsed["signing_input"], parsed["signature"], choice["key"], parsed["alg"]
+        )
+    except (ValueError, TypeError, KeyError, OverflowError):
+        verified = False
+    if not verified:
+        return _result("signature")
     claims = check_claims(parsed["claims"], policy)
     if not claims["ok"]:
         return _result(claims["reason"])
-    if not verify_signature(
-        parsed["signing_input"], parsed["signature"], choice["key"], parsed["alg"]
-    ):
-        return _result("signature")
     return {
         "ok": True,
         "reason": None,
